@@ -1,0 +1,620 @@
+---
+title: "Customer Churn Prediction: A Statistical and Machine Learning Analysis"
+author: "Giannis Vatsakis"
+output: 
+  html_document:
+    theme: simplex
+    toc: TRUE
+    toc_float: TRUE
+    df_print: "kable"
+editor_options:
+  chunk_output_type: console
+---
+
+
+
+# 1. Introduction
+
+This study combines statistical inference and predictive modeling to investigate drivers of customer churn. Customer churn represents customers who discontinue a company's service. 
+
+Understanding the factors that influence churn allows companies to design targeted retention strategies and reduce revenue loss.
+
+---
+
+
+
+# 2. Load Libraries
+
+```{r setup, message=FALSE, warning=FALSE}
+
+library(tidyr)
+library(car)          # for vif
+library(pROC)
+library(caret)
+library(reshape2)     # for melting the correlation matrix
+library(ggplot2)
+library(dplyr)
+library(rcompanion)   # for Cramér's V 
+library(randomForest)
+
+```
+
+---
+
+
+
+# 3. Load Data
+
+```{r load-data}
+
+churn_data <- read.csv("data/WA_Fn-UseC_-Telco-Customer-Churn.csv")
+
+head(churn_data)
+
+```
+
+---
+
+
+
+# 4. Data Preparation
+
+## 4.1: Select and Convert Target Variable
+
+Check structure:
+
+```{r}
+
+str(churn_data)
+
+```
+
+---
+
+**Comment:**  
+Variables related to pricing, customer commitment, service characteristics and demographics are selected as potential predictors of churn. 
+
+Categorical variables are converted into factors, so they can be more effectively used within the logistic regression model later on.
+
+```{r data-cleaning}
+
+churn_data$Churn <- ifelse(churn_data$Churn == "Yes", 1, 0)
+
+churn_data$Churn <- as.factor(churn_data$Churn)
+churn_data$gender <- as.factor(churn_data$gender)
+churn_data$Partner <- as.factor(churn_data$Partner)
+churn_data$Dependents <- as.factor(churn_data$Dependents)
+churn_data$MultipleLines <- as.factor(churn_data$MultipleLines)
+churn_data$InternetService <- as.factor(churn_data$InternetService)
+churn_data$Contract <- as.factor(churn_data$Contract)
+churn_data$PaymentMethod <- as.factor(churn_data$PaymentMethod)
+churn_data$PaperlessBilling <- as.factor(churn_data$PaperlessBilling)
+
+```
+
+---
+
+## 4.2: Chi-Squared Test for the Categorical Variables
+
+Chi-squared tests examine associations between the categorical variables examined, and customer churn. 
+
+```{r chi-test and cramerV , message=FALSE, warning=FALSE}
+
+# Hypothesis H0: Variable and Churn are independent
+chi_squared_test <- function(data, target, categorical_vars, alpha = 0.05) {
+
+  results <- data.frame(
+    Variable = character(),
+    Chi_Square = numeric(),
+    DF = numeric(),
+    P_Value = numeric(),
+    Cramers_V = numeric(),
+    Significant = logical(),
+    stringsAsFactors = FALSE
+  )
+
+  for (var in categorical_vars) {
+
+    # Create contingency table
+    tbl <- table(data[[var]], data[[target]])
+    
+    # Perform Chi-Squared test
+    test <- chisq.test(tbl)
+    
+    # Perform Cramér's V 
+    cramer_v <- cramerV(tbl)
+
+
+    # Store results
+    results <- rbind(results, data.frame(
+      Variable = var,
+      Chi_Square = as.numeric(test$statistic),
+      DF = as.numeric(test$parameter),
+      P_Value = test$p.value,
+      Cramers_V = cramer_v,
+      Significant = test$p.value < alpha
+    ))
+
+    cat("\n============================\n")
+    cat("Variable:", var, "\n")
+    print(test)
+  }
+
+  return(results)
+}
+
+categorical_variables <- c("gender", "Partner", "Dependents", "PhoneService", "MultipleLines", "InternetService", "OnlineSecurity", "OnlineBackup", "DeviceProtection", "TechSupport", "StreamingTV", "StreamingMovies", "Contract", "PaperlessBilling", "PaymentMethod" )
+
+chi_results <- chi_squared_test(
+  data = churn_data,
+  target = "Churn",
+  categorical_vars = categorical_variables
+)
+
+print(chi_results)
+
+# Visualization of Results
+chi_results %>%
+  arrange(Cramers_V) %>%
+  ggplot(aes(x = reorder(Variable, Cramers_V), y = Cramers_V)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Strength of Association Between Variables and Customer Churn",
+    x = "Variable",
+    y = "Cramér's V"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 12)
+  )
+
+```
+
+**Interpretation**
+Most service-related variables, except phone service, including contract type, online security, internet service, and technical support, show strong statistical relationships with churn behavior, whereas demographic variables like partners, dependents and especially gender, do not appear to significantly influence churn rates. In addition, the payment method is also a variable that should not be overlooked.
+
+Comparison of Cramér’s V statistics also verifies the results.
+
+---
+
+## 4.3: Pearson Correlation Check for the Continuous Variables
+
+```{r pearson-cor, message=FALSE, warning=FALSE}
+
+continuous_vars <- c("tenure","MonthlyCharges", "TotalCharges")
+
+# Subset the continuous variables
+cont_data <- churn_data[, continuous_vars]
+
+# Compute correlation matrix
+cor_matrix <- cor(cont_data, use = "complete.obs")  # handles NAs
+
+# Melt the matrix for ggplot
+cor_melt <- melt(cor_matrix)
+
+ggplot(cor_melt, aes(Var1, Var2, fill = value)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white",
+                       midpoint = 0, limit = c(-1,1), space = "Lab",
+                       name="Correlation") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1)) +
+  coord_fixed() +
+  geom_text(aes(label = round(value, 2)), color = "black", size = 4)
+
+```  
+
+**Interpretation**
+The result indicates a strong positive correlation between tenure and total charges, which is expected given that total charges accumulate over the duration of the customer's subscription. Remaining variable pairs exhibit relatively weak correlations.
+
+
+---
+
+
+
+
+# 5. Exploratory Data Analysis
+
+Exploratory analysis was conducted to understand customer churn patterns and identify variables potentially associated with churn behavior.
+
+## 5.1: Overall Churn Rate
+
+```{r churn-rate}
+
+mean(as.numeric(as.character(churn_data$Churn)))
+
+```
+
+**Interpretation:**  
+Approximately 26.5% of customers have churned, indicating that roughly one quarter of the customer base discontinued the service.
+This level of churn highlights the importance of identifying factors associated with customer retention.
+
+---
+
+## 5.2: Monthly Charges vs Churn
+
+```{r monthly-charges}
+
+ggplot(churn_data, aes(x = MonthlyCharges, fill = Churn)) +
+  geom_density(alpha = 0.4)
+
+ggplot(churn_data, aes(x = Churn, y = MonthlyCharges, fill = Churn)) +
+  geom_boxplot()
+
+```
+
+**Interpretation:**  
+Customers who churn appear to have higher monthly charges on average, suggesting that price does affect customers' decision to leave.
+
+---
+
+## 5.3: Contract Type vs Churn
+
+```{r contract-churn}
+
+contract_churn <- prop.table(
+  table(churn_data$Contract, churn_data$Churn),
+  margin = 1
+)
+contract_churn
+
+ggplot(churn_data, aes(x = Contract, fill = Churn)) +
+  geom_bar(position = "fill") +
+  ylab("Proportion") +
+  ggtitle("Churn Rate by Contract Type") + theme_minimal() + theme(plot.title = element_text(hjust = 0.5))
+
+```
+
+**Interpretation:**  
+Customers on month-to-month contracts exhibit substantially higher churn proportions compared to customers with one-year or two-year contracts. This pattern likely reflects the lower switching costs faced by short-term subscribers.
+
+---
+
+## 5.4: Tenure vs Churn
+
+```{r tenure-churn}
+
+ggplot(churn_data, aes(x = tenure, fill = Churn)) +
+  geom_density(alpha = 0.4) +
+  labs(
+    title = "Customer Tenure Distribution by Churn Status",
+    x = "Tenure (Months)",
+    y = "Density"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+```
+
+**Interpretation**
+Customers with shorter tenure exhibit considerably higher churn rates, while long-term customers are significantly less likely to leave. 
+
+
+---
+
+
+
+The majority of the variables will be examined further in the statistical and predictive modeling sections following.
+
+# 6. Logistic Regression Model
+
+```{r logistic-model}
+
+log_model <- glm(
+  Churn ~ MonthlyCharges + tenure + Contract + InternetService + PaymentMethod +
+  Partner + Dependents + MultipleLines + PaperlessBilling + gender,
+  data = churn_data,
+  family = binomial
+)
+
+summary(log_model)
+
+```
+
+**Comment**
+To maintain interpretability and avoid multicollinearity issues, the logistic regression model was estimated using a reduced set of predictors. Internet service and variables like online security, tech support, online backup, device protection and streaming are aliased coefficients, so the latter will not be used in the logistics regression model. Same applies to tenure and total charges variables, as deduced from the Pearson correlation check.
+
+---
+
+## 6.1: Odds Ratios
+
+```{r odds-ratio}
+
+round(exp(coef(log_model)), 4)
+
+```
+
+**Interpretation:**  
+
+1) Key Drivers of Churn
+
+ - Contract Length / Customer Tenure:
+Customers with one-year contracts have approximately 52% lower odds of churn, while customers with two-year contracts exhibit nearly 78% lower odds, compared to month-to-month customers.
+This highlights contractual commitment as one of the strongest retention factors.
+
+ - Internet Service:
+Customers using fiber optic internet services show substantially higher churn odds, potentially indicating dissatisfaction related to pricing or service.
+
+ - Payment Method / Paperless Billing:
+Customers paying via electronic check demonstrate higher churn likelihood, which may indicate behavioral or billing friction factors.
+
+2) Secondary Factors
+
+  - Multiple Lines:
+Customers with multiple phone lines have slightly higher churn odds, increasing with no phone service.
+
+  - Dependents:
+Customers with dependents are less likely to churn.
+
+3) Insignificant Factors
+
+  - Partner:
+The effect of having or not having a partner is extremely small.
+
+  - Gender:
+Essentially no difference between genders.
+
+---
+
+## 6.2: Churn Risk
+
+```{r predicted-risk}
+
+churn_data$churn_probability <- predict(
+  log_model,
+  type = "response"
+)
+head(churn_data$churn_probability)
+
+```
+
+**Comment**
+The model assigns a risk score to each customer, based on their probability to churn.
+
+---
+
+### Risk Groups
+
+```{r risk-groups}
+
+churn_data$risk_group <- cut(
+  churn_data$churn_probability,
+  breaks = c(0,0.3,0.6,1),
+  labels = c("Low Risk","Medium Risk","High Risk")
+)
+table(churn_data$risk_group)
+
+```
+
+**Comment**
+The customers are assigned into groups depending on their risk score.
+
+---
+
+### Risk Plot
+
+```{r risk-plot}
+
+ggplot(churn_data, aes(x = risk_group , fill = Churn)) +
+  geom_bar(position = "fill") + xlab("Risk Group") + ylab("Proportion") + ggtitle("Observed Churn Rate by Risk Group") +
+  theme_minimal() + theme(plot.title = element_text(hjust = 0.5))
+
+```
+
+**Interpretation:**
+Customers in the high-risk category churn much more frequently than those in lower-risk groups, showing that the model’s predicted probabilities can help identify customers most at risk of leaving.
+
+---
+
+## 6.3: Model Diagnostics
+
+### Multicollinearity Check
+
+```{r vif}
+
+vif(log_model)
+
+vif_values <- vif(log_model)
+
+vif_df <- data.frame(
+  Variable = rownames(vif_values),
+  VIF = vif_values[, "GVIF^(1/(2*Df))"]
+)
+
+# Visualization of the results
+ggplot(vif_df, aes(x = reorder(Variable, VIF), y = VIF)) +
+  geom_col(fill = "steelblue") +
+  geom_hline(yintercept = 5, linetype = "dashed", color = "red") +
+  coord_flip() +
+  labs(
+    title = "Variance Inflation Factor (VIF) for Logistic Regression Predictors",
+    x = "Predictor",
+    y = "Adjusted VIF"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 12)
+  )
+
+```
+
+**Interpretation**
+All predictors exhibit low VIF values(< 5), suggesting that multicollinearity is not a concern and coefficient estimates are stable.
+
+---
+
+### ROC Curve and AUC
+
+```{r roc}
+
+probabilities <- predict(log_model, type = "response")
+
+roc_curve <- roc(churn_data$Churn, probabilities)
+
+plot(roc_curve)
+
+auc(roc_curve)
+
+```
+
+**Comment**  
+The ROC curve and AUC reported above are evaluated on the full training dataset as an in-sample diagnostic to verify model fit. 
+The formal out-of-sample validation is conducted in Section 7 using a held-out test set.
+
+---
+
+
+
+
+# 7. Model Training and Validation
+
+The model will now face new data in addition to the data it previously evaluated. This way we can predict the effectiveness of the model on new customers.
+
+---
+
+## 7.1: Unseen Customers
+
+```{r train-test-split}
+
+set.seed(123)
+
+train_index <- createDataPartition(
+  churn_data$Churn,
+  p = 0.7,
+  list = FALSE
+)
+
+train_data <- churn_data[train_index, ]
+test_data  <- churn_data[-train_index, ]
+
+```
+
+## 7.2: Trained Logistic Regression Model
+
+```{r trained-model}
+
+log_model <- glm(
+    Churn ~ MonthlyCharges + tenure + Contract + InternetService + PaymentMethod +
+    Partner + Dependents + MultipleLines + PaperlessBilling + gender,
+  data = train_data,
+  family = binomial
+)
+
+```
+
+---
+
+### ROC Curve and AUC
+
+```{r test-auc}
+
+test_prob <- predict(
+  log_model,
+  newdata = test_data,
+  type = "response"
+)
+
+roc_test <- roc(test_data$Churn, test_prob)
+
+plot(roc_test)
+
+auc(roc_test)
+
+```
+
+**Interpretation:**  
+The model performs just as well on unseen customers as it did during training (AUC ≈ 0.84), which is a good sign as it means it has learned genuine patterns in the data rather than simply memorizing the training examples.
+
+---
+
+
+
+# 8. Random Forest Model
+
+```{r random-forest}
+
+rf_model <- randomForest(
+  Churn ~ gender + Partner + Dependents + tenure + PhoneService + MultipleLines + InternetService + OnlineSecurity + OnlineBackup + DeviceProtection + TechSupport + StreamingTV + StreamingMovies + Contract + PaperlessBilling + PaymentMethod + MonthlyCharges,
+  data = train_data,
+  importance = TRUE
+)
+
+```
+
+**Comment**
+The random forest model does not break with multicollinearity like the logistic regression model, so extra predictors are included.
+
+---
+
+## 8.1: Importance and Visualization of Random Forest Model
+
+```{r importance-visualization}
+
+importance(rf_model)
+varImpPlot(rf_model)
+
+```
+
+**Interpretation**
+The random forest model highlights tenure, contract type and monthly charges as the most influential predictors of churn. In addition, variables related to service features, such as online security and technical support, also contribute meaningfully to predictive performance. In contrast, demographic characteristics such as gender show negligible importance. 
+
+The results are in agreement with those of the logistic regression model. 
+
+---
+
+### ROC Curve and AUC
+
+```{r rf-performance}
+
+rf_prob <- predict(
+  rf_model,
+  newdata = test_data,
+  type = "prob"
+)[,2]
+
+roc_rf <- roc(test_data$Churn, rf_prob)
+
+auc(roc_rf)
+
+```
+
+**Interpretation:**
+The random forest model achieved an AUC of 0.83, matching the performance of the logistic regression model and further confirming the robustness of the identified predictors across different modeling approaches.
+
+---
+
+
+
+# 9. Key Insights
+
+Based on the exploratory analysis, statistical tests, and predictive modeling, several important factors influencing customer churn were identified.
+
+  - Contract type emerged as the strongest predictor of churn. Customers with month-to-month contracts exhibit substantially higher churn rates compared to customers with one-year or two-year contracts. Longer contract commitments significantly reduce churn likelihood.
+
+  - Monthly charges are positively associated with churn. Customers paying higher monthly fees tend to churn more frequently, suggesting that pricing or perceived value may influence retention.
+
+  - Customer tenure plays an important role in retention. Customers with shorter tenure are considerably more likely to churn, while long-term customers demonstrate much lower churn probabilities.
+
+  - Service-related features influence churn behavior. Variables such as internet service type, online security, and technical support show meaningful associations with churn, indicating that service quality and additional features may affect customer satisfaction.
+
+  - Demographic characteristics show limited influence on churn. Variables such as gender and household structure exhibit relatively weak relationships with churn behavior compared to service and contract-related factors.
+  
+---
+
+
+
+# 10. Conclusion and Business Implications
+
+This analysis investigated customer churn patterns using statistical methods and predictive modeling techniques. The results consistently highlight contract structure, pricing, and customer tenure as the most influential drivers of churn behavior.
+
+
+Customers on short-term contracts and those paying higher monthly charges are significantly more likely to discontinue service, while long-term customers demonstrate stronger retention. These findings suggest that customer commitment and perceived service value play a central role in retention outcomes.
+
+Identifying high-risk customers early allows companies to implement targeted retention strategies, reducing churn and improving long-term customer value.
+
+From a business perspective, the results indicate that companies may reduce churn by encouraging longer-term contracts, improving the perceived value of higher-priced plans, and focusing retention efforts on newly acquired customers, who face the highest risk of churn.
+
+Overall, the analysis demonstrates how combining exploratory data analysis, statistical inference, and machine learning models can provide valuable insights into customer behavior and support data-driven decision making.
+
+---
